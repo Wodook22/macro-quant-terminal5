@@ -239,50 +239,62 @@ def get_fred_client() -> Optional[object]:
         return None
 
 
+def _apply_transform(s: pd.Series, transform: str) -> pd.Series:
+    if transform == "/1000": return s / 1000
+    if transform == "/100":  return s / 100
+    return s
+
+
+def _load_fred_via_api(series_id: str, fred_key: str, transform: str) -> pd.Series:
+    """fredapi 방식 — 요청 간 0.5초 딜레이로 Rate Limit 방지."""
+    fred = Fred(api_key=fred_key)
+    time.sleep(0.5)                  # Rate Limit 방지
+    s = fred.get_series(series_id)
+    s = pd.to_numeric(s, errors="coerce").dropna()
+    s.index = pd.to_datetime(s.index)
+    s.index.name = "DATE"
+    return _apply_transform(s, transform).rename(series_id)
+
+
+def _load_fred_via_csv(series_id: str, transform: str) -> pd.Series:
+    """CSV fallback — pandas timeout 파라미터 없이 requests로 직접."""
+    url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
+    resp = requests.get(url, timeout=20)
+    resp.raise_for_status()
+    from io import StringIO
+    df = pd.read_csv(StringIO(resp.text))
+    df.columns = [c.strip() for c in df.columns]
+    date_col = next((c for c in df.columns if "date" in c.lower()), df.columns[0])
+    val_cols  = [c for c in df.columns if c != date_col]
+    if not val_cols:
+        return pd.Series(dtype=float, name=series_id)
+    val_col = val_cols[0]
+    df[date_col] = pd.to_datetime(df[date_col], errors="coerce")
+    df[val_col]  = pd.to_numeric(df[val_col].replace(".", np.nan), errors="coerce")
+    s = df.dropna(subset=[date_col, val_col]).set_index(date_col)[val_col].sort_index()
+    s.index.name = "DATE"
+    return _apply_transform(s, transform).rename(series_id)
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_fred_series(series_id: str, fred_key: str) -> pd.Series:
     """
-    fredapi로 FRED 시리즈 로드.
-    fredapi 없거나 키 없으면 CSV fallback 시도.
+    fredapi → CSV fallback 순서로 FRED 시리즈 로드.
+    Rate Limit 방지를 위해 요청 간 딜레이 적용.
     """
-    meta = FRED_META.get(series_id, {})
+    meta      = FRED_META.get(series_id, {})
     transform = meta.get("transform", "none")
 
-    # ── 방법 1: fredapi (안정적) ──────────────────────────────
+    # ── 방법 1: fredapi ───────────────────────────────────────
     if HAS_FREDAPI and fred_key:
         try:
-            fred = Fred(api_key=fred_key)
-            s = fred.get_series(series_id)
-            s = pd.to_numeric(s, errors="coerce").dropna()
-            s.index = pd.to_datetime(s.index)
-            s.index.name = "DATE"
-            if transform == "/1000":
-                s = s / 1000
-            elif transform == "/100":
-                s = s / 100
-            return s.rename(series_id)
+            return _load_fred_via_api(series_id, fred_key, transform)
         except Exception as e:
             st.warning(f"fredapi {series_id} 실패, CSV fallback 시도: {e}")
 
-    # ── 방법 2: CSV fallback (fredapi 없거나 키 없을 때) ───────
+    # ── 방법 2: CSV fallback (requests 기반, timeout 인수 없음) ─
     try:
-        url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
-        df = pd.read_csv(url, timeout=15)
-        df.columns = [c.strip() for c in df.columns]
-        date_col = next((c for c in df.columns if "date" in c.lower()), df.columns[0])
-        val_cols = [c for c in df.columns if c != date_col]
-        if not val_cols:
-            return pd.Series(dtype=float, name=series_id)
-        val_col = val_cols[0]
-        df[date_col] = pd.to_datetime(df[date_col], errors="coerce")
-        df[val_col] = pd.to_numeric(df[val_col].replace(".", np.nan), errors="coerce")
-        s = df.dropna(subset=[date_col, val_col]).set_index(date_col)[val_col].sort_index()
-        s.index.name = "DATE"
-        if transform == "/1000":
-            s = s / 1000
-        elif transform == "/100":
-            s = s / 100
-        return s.rename(series_id)
+        return _load_fred_via_csv(series_id, transform)
     except Exception as e:
         st.warning(f"FRED {series_id} 로드 실패: {e}")
         return pd.Series(dtype=float, name=series_id)
@@ -291,6 +303,7 @@ def load_fred_series(series_id: str, fred_key: str) -> pd.Series:
 @st.cache_data(ttl=3600, show_spinner=False)
 def build_macro(fred_key: str) -> pd.DataFrame:
     series_dict = {}
+    # 순차 로드 — 동시 요청 방지 (Rate Limit 해결)
     for sid in FRED_META:
         s = load_fred_series(sid, fred_key)
         if not s.empty:
@@ -1014,7 +1027,7 @@ crypto_tickers = list(CRYPTO_TICKERS.values())
 global_tickers = list(GLOBAL_INDICES.values())
 kr_tickers     = list(KR_ETFS.values()) + [t for tl in KR_STOCKS.values() for t in tl]
 
-with st.spinner("📡 데이터 수집 중... (최초 실행 시 1~2분 소요)"):
+with st.spinner("📡 데이터 수집 중... (FRED API Rate Limit 방지로 순차 로드, 최초 1~2분 소요)"):
     macro_df               = build_macro(ENV_FRED_KEY)
     sector_close, sect_vol = fetch_prices(all_us,         period=analysis_period)
     stock_close,  stk_vol  = fetch_prices(ALL_STOCKS,     period=analysis_period)
